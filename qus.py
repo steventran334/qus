@@ -100,6 +100,66 @@ def bmode_image(bmode_path, iframe=1):
     return LCI, contrast, extent, RF.shape
 
 
+def short_label(lbl):
+    """'2026-05-29-15-24-58_NBs 4p-2026-05-29-14-25-10_1' -> 'NBs 4p'."""
+    import re
+    m = re.match(r"^\d{4}(?:-\d{2}){5}_(.+?)-\d{4}(?:-\d{2}){5}(?:_\d+)?$", lbl)
+    return m.group(1) if m else lbl
+
+
+def roi_extent(mask, extent):
+    """Axial / lateral range (mm) covered by a mask on the RF grid."""
+    rows, cols = mask.shape
+    r = np.where(mask.any(axis=1))[0]; c = np.where(mask.any(axis=0))[0]
+    if not len(r):
+        return None
+    lat0, lat1, ax1, ax0 = extent
+    ax_mm = lambda i: ax0 + (ax1 - ax0) * i / (rows - 1)
+    lat_mm = lambda j: lat0 + (lat1 - lat0) * j / (cols - 1)
+    return {"ax": (ax_mm(r[0]), ax_mm(r[-1])), "lat": (lat_mm(c[0]), lat_mm(c[-1])),
+            "npix": int(mask.sum())}
+
+
+def roi_preview_fig(LCI, extent, mask, title=""):
+    """B-mode in mm with the ROI mask shaded and outlined."""
+    fig, ax = plt.subplots(figsize=(4.6, 4.6))
+    ax.imshow(LCI, cmap="gray", vmin=-60, vmax=0, aspect="auto", extent=extent)
+    ax.imshow(np.ma.masked_where(~mask, mask.astype(float)), cmap="winter", alpha=0.18,
+              vmin=0, vmax=1, aspect="auto", extent=extent, interpolation="nearest")
+    rows, cols = mask.shape
+    xs = np.linspace(extent[0], extent[1], cols); ys = np.linspace(extent[3], extent[2], rows)
+    ax.contour(xs, ys, mask.astype(float), levels=[0.5], colors="#00a88f", linewidths=1.8)
+    e = roi_extent(mask, extent)
+    if e:
+        for v in e["ax"]:
+            ax.axhline(v, color="#f2a600", lw=1, ls="--")
+        for v in e["lat"]:
+            ax.axvline(v, color="#f2a600", lw=1, ls="--")
+    ax.set_xlabel("Lateral (mm)"); ax.set_ylabel("Axial (mm)")
+    if title:
+        ax.set_title(title, fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def show_roi_preview(LCI, extent, mask, title):
+    e = roi_extent(mask, extent)
+    p1, p2 = st.columns([3, 2])
+    with p1:
+        fig = roi_preview_fig(LCI, extent, mask, title)
+        st.pyplot(fig); plt.close(fig)
+    with p2:
+        if e:
+            st.metric("Axial range", f"{e['ax'][0]:.2f} – {e['ax'][1]:.2f} mm",
+                      f"{e['ax'][1] - e['ax'][0]:.2f} mm deep", delta_color="off")
+            st.metric("Lateral range", f"{e['lat'][0]:.2f} – {e['lat'][1]:.2f} mm",
+                      f"{e['lat'][1] - e['lat'][0]:.2f} mm wide", delta_color="off")
+            st.metric("Mask size", f"{e['npix']:,} px",
+                      f"{100 * e['npix'] / mask.size:.0f}% of the image", delta_color="off")
+        else:
+            st.warning("The ROI covers no pixels.")
+
+
 def lci_to_uint8(LCI, vmin=-60, vmax=0):
     """Map a dB image to 0-255 grayscale for canvas background."""
     img = np.clip(LCI, vmin, vmax)
@@ -239,8 +299,7 @@ with tab_roi:
     else:
         labels = [a[0] for a in acqs]
         # friendly short labels (e.g. the power token if present)
-        sel = st.selectbox("Acquisition", labels,
-                           format_func=lambda s: s[:60] + ("…" if len(s) > 60 else ""))
+        sel = st.selectbox("Acquisition", labels, format_func=short_label)
         bmode_path = dict(acqs)[sel]
 
         LCI, contrast, extent, rf_shape = bmode_image(bmode_path)
@@ -288,6 +347,9 @@ with tab_roi:
                 else:
                     pts = []
                 if len(pts) >= 3:
+                    st.markdown("**ROI preview** (drawn polygon, not yet saved)")
+                    show_roi_preview(LCI, extent, polygon_to_mask(pts, rf_shape, disp_w, disp_h),
+                                     short_label(sel))
                     if st.button("Save this ROI"):
                         mask = polygon_to_mask(pts, rf_shape, disp_w, disp_h)
                         ss.rois[sel] = {"vertices": pts, "shape": rf_shape,
@@ -300,9 +362,21 @@ with tab_roi:
         # show saved ROIs
         if ss.rois:
             st.divider()
+            applied = (ss.shared_roi if (roi_mode.startswith("One") and ss.shared_roi)
+                       else ss.rois.get(sel))
+            if applied:
+                st.markdown(f"**ROI that will be used for {short_label(sel)}**"
+                            + (" (shared ROI)" if roi_mode.startswith("One") else ""))
+                show_roi_preview(LCI, extent,
+                                 polygon_to_mask(applied["vertices"], applied["shape"],
+                                                 *applied["disp"]),
+                                 short_label(sel))
             st.caption("Saved ROIs")
             for lbl, r in ss.rois.items():
-                st.write(f"• {lbl[:50]} — {r['npix']} px")
+                e = roi_extent(polygon_to_mask(r["vertices"], r["shape"], *r["disp"]), extent)
+                rng = (f" — axial {e['ax'][0]:.2f}–{e['ax'][1]:.2f} mm, "
+                       f"lateral {e['lat'][0]:.2f}–{e['lat'][1]:.2f} mm") if e else ""
+                st.write(f"• {short_label(lbl)} — {r['npix']:,} px{rng}")
 
 
 # ---- Tab 2: run -------------------------------------------------------- #
@@ -312,16 +386,25 @@ with tab_run:
     elif not ss.rois and ss.shared_roi is None:
         st.info("Draw at least one ROI in tab 1.")
     else:
-        st.write("Acquisitions ready to process:")
-        to_run = []
+        ready = {}
         for lbl, path in acqs:
             roi = ss.shared_roi if (roi_mode.startswith("One") and ss.shared_roi) else ss.rois.get(lbl)
-            status = "✓ ROI" if roi else "— no ROI"
-            st.write(f"• {lbl[:55]} … {status}")
             if roi:
-                to_run.append((lbl, path, roi))
+                ready[lbl] = (path, roi)
+        missing = [short_label(l) for l, _ in acqs if l not in ready]
+        chosen = st.multiselect(
+            "Acquisitions to process", list(ready), default=list(ready), key="run_sel",
+            format_func=short_label,
+            help="Only acquisitions with an ROI are listed. Remove any you don't want to run.")
+        if missing:
+            st.caption("No ROI yet (draw one in tab 1 to add): " + ", ".join(missing))
+        done = [short_label(l) for l in chosen if l in ss.results]
+        if done:
+            st.caption("Already processed (will be re-run): " + ", ".join(done))
+        to_run = [(l, *ready[l]) for l in chosen]
 
-        if st.button("Run QUS on all with ROIs", type="primary"):
+        if st.button(f"Run QUS on {len(to_run)} selected", type="primary",
+                     disabled=not to_run):
             prog = st.progress(0.0, text="Starting…")
             n_run = len(to_run)
             for i, (lbl, path, roi) in enumerate(to_run):
@@ -427,8 +510,7 @@ with tab_results:
                     "offset if they were not started together.</span>",
                     unsafe_allow_html=True)
         oc1, oc2, oc3 = st.columns([2, 1, 1])
-        ov_lbl = oc1.selectbox("Acquisition", labels, key="ov_acq",
-                               format_func=lambda s: s[:60] + ("…" if len(s) > 60 else ""))
+        ov_lbl = oc1.selectbox("Acquisition", labels, key="ov_acq", format_func=short_label)
         ov_par = oc2.selectbox("QUS parameter", list(QUS_PARAMS), key="ov_par",
                                format_func=lambda k: QUS_PARAMS[k].split(" (")[0])
         ov_off = oc3.number_input("Pressure offset (s)", value=0.0, step=0.2, key="ov_off",
