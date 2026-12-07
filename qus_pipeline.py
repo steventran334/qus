@@ -283,9 +283,10 @@ def run_qus_frame(bmode_path, mask, ref, iframe=1):
 # ----------------------------------------------------------------------------- #
 #  High-level: per-frame trajectory  (NEW — not in MATLAB)
 # ----------------------------------------------------------------------------- #
-def run_qus_trajectory(bmode_path, mask, ref, n_frames=None, progress=True):
+def run_qus_trajectory(bmode_path, mask, ref, n_frames=None, progress=True, callback=None):
     """Compute QUS for every frame. Returns dict of arrays:
-    frames, SS, MBF, YINT, us_core, plus the param dict."""
+    frames, SS, MBF, YINT, us_core, plus the param dict.
+    callback(frame, n_frames), if given, is called after every frame."""
     param = parse_vsi_xml(str(bmode_path).replace(".iq.bmode", ".iq.xml"))
     fmax, _ = read_file_header(bmode_path)
     if n_frames:
@@ -306,6 +307,8 @@ def run_qus_trajectory(bmode_path, mask, ref, n_frames=None, progress=True):
         SS[fr - 1], MBF[fr - 1], YINT[fr - 1] = fit_qus(freq, nor, LF, UF, MF)
         if progress and fr % 50 == 0:
             print(f"    frame {fr}/{fmax}")
+        if callback is not None:
+            callback(fr, fmax)
     return dict(frames=np.arange(1, fmax + 1), SS=SS, MBF=MBF, YINT=YINT,
                 us_core=core, param=param)
 

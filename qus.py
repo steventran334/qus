@@ -321,14 +321,24 @@ with tab_run:
                 to_run.append((lbl, path, roi))
 
         if st.button("Run QUS on all with ROIs", type="primary"):
-            prog = st.progress(0.0)
+            prog = st.progress(0.0, text="Starting…")
+            n_run = len(to_run)
             for i, (lbl, path, roi) in enumerate(to_run):
                 mask = polygon_to_mask(roi["vertices"], roi["shape"], *roi["disp"])
-                traj = qp.run_qus_trajectory(path, mask, ref, n_frames=n_frames, progress=False)
+
+                def _tick(fr, fmax, i=i, lbl=lbl):
+                    if fr % 5 and fr != fmax:
+                        return
+                    prog.progress(min((i + fr / fmax) / n_run, 1.0),
+                                  text=f"Run {i + 1}/{n_run} · frame {fr}/{fmax} · {lbl[:45]}")
+
+                traj = qp.run_qus_trajectory(path, mask, ref, n_frames=n_frames, progress=False,
+                                             callback=_tick)
                 times = qp.read_frame_times(path)[:len(traj["us_core"])]
                 dest = qp.quantify_destruction(traj["us_core"], times, label=lbl)
                 ss.results[lbl] = {"traj": traj, "times": times, "destruction": dest}
                 prog.progress((i + 1) / len(to_run))
+            prog.progress(1.0, text=f"Done · {n_run} acquisitions")
             st.success(f"Processed {len(to_run)} acquisitions.")
 
 
