@@ -235,6 +235,40 @@ def overlay_figure(frames, t_s, y, ylabel, sync, offset_s=0.0, title=""):
     return fig
 
 
+def rf_grid(bmode_path):
+    """(axial mm per row, lateral mm per column) of an acquisition's RF grid,
+    read from its .iq.xml (matches reconstruct_rf without reconstructing)."""
+    p = qp.parse_vsi_xml(str(bmode_path).replace(".iq.bmode", ".iq.xml"))
+    rows = int(p["BmodeNumSamples"]) * (8 if p["BmodeQuad2x"] else 16)
+    cols = int(p["BmodeNumFocalZones"] * p["BmodeNumLines"])
+    return (np.linspace(p["BmodeDepthOffset"], p["BmodeDepth"], rows),
+            np.linspace(0, p["BmodeWidth"], cols))
+
+
+def roi_poly_mm(roi):
+    """Saved ROI -> polygon in (lateral mm, axial mm), using the extent of the
+    acquisition it was drawn on."""
+    dw, dh = roi["disp"]
+    lat0, lat1, ax1, ax0 = roi["extent"]
+    v = np.asarray(roi["vertices"], float)
+    return np.column_stack([lat0 + v[:, 0] / dw * (lat1 - lat0),
+                            ax0 + v[:, 1] / dh * (ax1 - ax0)])
+
+
+def roi_mask_for(roi, bmode_path):
+    """Rasterize a saved ROI onto one acquisition's own RF grid, in mm, so a
+    shared ROI stays at the same depth even when imaging depth/width differ."""
+    ax_mm, lat_mm = rf_grid(bmode_path)
+    if "extent" not in roi:                       # ROI saved by an older version
+        if tuple(roi["shape"]) != (len(ax_mm), len(lat_mm)):
+            raise ValueError("this ROI was saved before ROIs were stored in mm and the "
+                             "acquisition's image size differs; redraw the ROI")
+        return polygon_to_mask(roi["vertices"], roi["shape"], *roi["disp"])
+    path = MplPath(roi_poly_mm(roi))
+    LL, AA = np.meshgrid(lat_mm, ax_mm)
+    return path.contains_points(np.column_stack([LL.ravel(), AA.ravel()])).reshape(AA.shape)
+
+
 def polygon_to_mask(vertices, shape, canvas_w, canvas_h):
     """Rasterize polygon (canvas pixel coords) onto the RF grid (shape = rows,cols).
     Matches MATLAB roipoly: point-in-polygon fill on the image grid."""
@@ -354,7 +388,8 @@ with tab_roi:
                     if st.button("Save this ROI"):
                         mask = polygon_to_mask(pts, rf_shape, disp_w, disp_h)
                         ss.rois[sel] = {"vertices": pts, "shape": rf_shape,
-                                        "disp": (disp_w, disp_h), "npix": int(mask.sum())}
+                                        "disp": (disp_w, disp_h), "npix": int(mask.sum()),
+                                        "extent": list(extent), "drawn_on": sel}
                         if roi_mode == "One ROI for all powers":
                             ss.shared_roi = ss.rois[sel]
                         st.success(f"ROI saved for {sel[:40]} — {int(mask.sum())} pixels"
@@ -368,15 +403,18 @@ with tab_roi:
             if applied:
                 st.markdown(f"**ROI that will be used for {short_label(sel)}**"
                             + (" (shared ROI)" if roi_mode.startswith("One") else ""))
-                show_roi_preview(LCI, extent,
-                                 polygon_to_mask(applied["vertices"], applied["shape"],
-                                                 *applied["disp"]),
-                                 short_label(sel))
+                try:
+                    show_roi_preview(LCI, extent, roi_mask_for(applied, bmode_path),
+                                     short_label(sel))
+                except ValueError as e:
+                    st.warning(f"Can't apply this ROI to {short_label(sel)}: {e}.")
             st.caption("Saved ROIs")
             for lbl, r in ss.rois.items():
-                e = roi_extent(polygon_to_mask(r["vertices"], r["shape"], *r["disp"]), extent)
-                rng = (f" — axial {e['ax'][0]:.2f}–{e['ax'][1]:.2f} mm, "
-                       f"lateral {e['lat'][0]:.2f}–{e['lat'][1]:.2f} mm") if e else ""
+                rng = ""
+                if "extent" in r:
+                    pm = roi_poly_mm(r)
+                    rng = (f" — axial {pm[:, 1].min():.2f}–{pm[:, 1].max():.2f} mm, "
+                           f"lateral {pm[:, 0].min():.2f}–{pm[:, 0].max():.2f} mm")
                 st.write(f"• {short_label(lbl)} — {r['npix']:,} px{rng}")
 
 
@@ -394,7 +432,8 @@ with tab_run:
                 ready[lbl] = (path, roi)
         missing = [short_label(l) for l, _ in acqs if l not in ready]
         chosen = st.multiselect(
-            "Acquisitions to process", list(ready), default=list(ready), key="run_sel",
+            "Acquisitions to process", list(ready), default=list(ready),
+            key="run_sel_" + str(abs(hash(tuple(ready)))),   # reset when the ROI set changes
             format_func=short_label,
             help="Only acquisitions with an ROI are listed. Remove any you don't want to run.")
         if missing:
@@ -409,7 +448,11 @@ with tab_run:
             prog = st.progress(0.0, text="Starting…")
             n_run = len(to_run)
             for i, (lbl, path, roi) in enumerate(to_run):
-                mask = polygon_to_mask(roi["vertices"], roi["shape"], *roi["disp"])
+                try:
+                    mask = roi_mask_for(roi, path)
+                except ValueError as e:
+                    st.error(f"{short_label(lbl)}: {e}. Skipped.")
+                    continue
 
                 def _tick(fr, fmax, i=i, lbl=lbl):
                     if fr % 5 and fr != fmax:

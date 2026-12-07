@@ -144,6 +144,12 @@ def roi_vertices_mm(roi, param):
     """Convert a saved app ROI (canvas pixel vertices) to (lateral mm, depth mm)."""
     if not roi:
         return None
+    if "extent" in roi:                      # extent of the acquisition it was drawn on
+        dw, dh = roi["disp"]
+        lat0, lat1, ax1, ax0 = roi["extent"]
+        v = np.asarray(roi["vertices"], float)
+        return np.column_stack([lat0 + v[:, 0] / dw * (lat1 - lat0),
+                                ax0 + v[:, 1] / dh * (ax1 - ax0)])
     dw, dh = roi["disp"]
     v = np.asarray(roi["vertices"], float)
     x = v[:, 0] / dw * param["BmodeWidth"]
