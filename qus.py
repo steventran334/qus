@@ -174,10 +174,25 @@ QUS_PARAMS = {"us_core": "QUS amplitude (a.u.)",
               "YINT": "Y-intercept (dB)"}
 
 
-def read_pressure_sync(raw):
-    """Read a spectro.m pressure *_sync*.csv (elapsed_s, pressure_kPa, OD600)."""
+def read_pressure_sync(raw, od_nm=600.0, half_nm=2.0):
+    """Read the OD recording for the overlay -> DataFrame(elapsed_s, pressure_kPa, OD600).
+
+    Accepts either a spectro.m pressure *_sync*.csv (elapsed_s, pressure_kPa, OD600)
+    or a spectro.m *_abs.csv (Clock_time, Elapsed_s, IntTime, NumAvg, one column per
+    wavelength); for the latter OD600 is the mean absorbance over od_nm +/- half_nm
+    and pressure_kPa is NaN (no pressure logged)."""
     import pandas as pd
     df = pd.read_csv(io.BytesIO(raw))
+    if "Elapsed_s" in df.columns and "OD600" not in df.columns:
+        meta = {"Clock_time", "Elapsed_s", "IntTime", "NumAvg"}
+        wl_cols = [c for c in df.columns if c not in meta]
+        wl = np.array([float(c) for c in wl_cols])
+        sel = np.abs(wl - od_nm) <= half_nm
+        if not sel.any():
+            sel = np.abs(wl - od_nm) == np.abs(wl - od_nm).min()
+        od = df[[c for c, k in zip(wl_cols, sel) if k]].to_numpy(float).mean(axis=1)
+        return pd.DataFrame({"elapsed_s": df["Elapsed_s"].to_numpy(float),
+                             "pressure_kPa": np.nan, "OD600": od}).dropna(subset=["OD600"])
     cols = {c.lower().strip(): c for c in df.columns}
     need = ["elapsed_s", "pressure_kpa", "od600"]
     missing = [n for n in need if n not in cols]
@@ -195,7 +210,8 @@ def overlay_figure(frames, t_s, y, ylabel, sync, offset_s=0.0, title=""):
     frames = np.asarray(frames); t_s = np.asarray(t_s, float) - t_s[0]
     dt = float(np.median(np.diff(t_s)))
     p_frame = (sync["elapsed_s"].to_numpy() + offset_s) / dt + 1
-    od = sync["OD600"].to_numpy(); pk = sync["pressure_kPa"].to_numpy()
+    od = sync["OD600"].to_numpy(); pk = sync["pressure_kPa"].to_numpy(float)
+    has_p = np.isfinite(pk).any()
     f_end = p_frame[-1]
     od_c = "#2b6cb0"
     with plt.rc_context({"font.family": "sans-serif",
@@ -213,21 +229,25 @@ def overlay_figure(frames, t_s, y, ylabel, sync, offset_s=0.0, title=""):
         ax2.set_ylabel("OD600", color=od_c)
         ax2.set_ylim(0, max(1.05, float(np.nanmax(od)) * 1.05))
         ax2.tick_params(axis="y", colors=od_c)
-        top = ax.secondary_xaxis("top")
-        step = 50 if pk.max() <= 400 else 100
-        kt = [k for k in np.arange(0, pk.max() + 1, step)]
-        if pk.max() - kt[-1] > step * 0.3:
-            kt.append(round(float(pk.max())))
-        top.set_xticks(np.interp(kt, pk, p_frame), labels=[f"{k:g}" for k in kt])
-        top.set_xlabel("Applied pressure (kPa)")
-        for a in (ax, ax2, top):
+        axes_ = [ax, ax2]
+        if has_p:
+            top = ax.secondary_xaxis("top")
+            step = 50 if np.nanmax(pk) <= 400 else 100
+            kt = [k for k in np.arange(0, np.nanmax(pk) + 1, step)]
+            if np.nanmax(pk) - kt[-1] > step * 0.3:
+                kt.append(round(float(np.nanmax(pk))))
+            top.set_xticks(np.interp(kt, pk, p_frame), labels=[f"{k:g}" for k in kt])
+            top.set_xlabel("Applied pressure (kPa)")
+            axes_.append(top)
+        for a in axes_:
             for s in a.spines.values():
                 s.set_linewidth(2)
             a.tick_params(direction="out", width=2, length=6, labelsize=11)
         ax2.spines["right"].set_color(od_c)
         h1, l1 = ax.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
         if f_end < frames[-1]:
-            h1 = h1 + [plt.Rectangle((0, 0), 1, 1, color="0.9")]; l1 = l1 + ["after sweep"]
+            h1 = h1 + [plt.Rectangle((0, 0), 1, 1, color="0.9")]
+            l1 = l1 + ["after sweep" if has_p else "after OD recording"]
         ax.legend(h1 + h2, l1 + l2, loc="upper left", bbox_to_anchor=(1.14, 1), frameon=False)
         if title:
             ax.set_title(title, pad=12)
@@ -566,7 +586,10 @@ with tab_results:
                                 help="Subtracts the mean of the first N frames.")
         ov_nb = oc5.number_input("Baseline frames", 1, 200, 25, key="ov_nb",
                                  disabled=not ov_delta)
-        sync_up = st.file_uploader("Pressure sync CSV", type=["csv"], key="ov_sync")
+        sync_up = st.file_uploader("Pressure sync CSV or spectro _abs.csv", type=["csv"],
+                                   key="ov_sync",
+                                   help="*_sync*.csv from a pressure run, or the _abs.csv from "
+                                        "spectro.m (OD600 = 598-602 nm mean; no pressure axis).")
 
         tr = ss.results[ov_lbl]["traj"]
         times = np.asarray(ss.results[ov_lbl]["times"], float)
@@ -575,7 +598,7 @@ with tab_results:
         traj_df = pd.DataFrame({"frame": fr_, "t_s": np.round(t_, 4),
                                 **{k: tr[k][:n] for k in QUS_PARAMS}})
         if sync_up is None:
-            st.info("Upload the pressure sync CSV to draw the overlay.")
+            st.info("Upload the pressure sync CSV (or the spectro _abs.csv) to draw the overlay.")
         else:
             try:
                 sync = read_pressure_sync(sync_up.getvalue())

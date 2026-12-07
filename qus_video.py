@@ -55,6 +55,7 @@ def render_overlay_video(bmode_path, frames, t_s, y, ylabel, sync, out_path,
 
     t_od = sync["elapsed_s"].to_numpy(float) + offset_s
     od = sync["OD600"].to_numpy(float); pk = sync["pressure_kPa"].to_numpy(float)
+    has_p = np.isfinite(pk).any()
     t_end = t_od[-1]
     ext = [0, param["BmodeWidth"], param["BmodeDepth"], param["BmodeDepthOffset"]]
 
@@ -84,21 +85,24 @@ def render_overlay_video(bmode_path, frames, t_s, y, ylabel, sync, out_path,
     ax2.plot(t_od, od, color=OD_C, lw=2, ls="--", label="OD600")
     ax2.set_ylim(0, max(1.05, float(od.max()) * 1.05))
     ax2.set_ylabel("OD600", color=OD_C); ax2.tick_params(axis="y", colors=OD_C)
-    top = ax.secondary_xaxis("top")
-    step = 50 if pk.max() <= 400 else 100
-    kt = list(np.arange(0, pk.max() + 1, step))
-    if pk.max() - kt[-1] > step * 0.3:
-        kt.append(round(float(pk.max())))
-    top.set_xticks(np.interp(kt, pk, t_od), labels=[f"{k:g}" for k in kt])
-    top.set_xlabel("Applied pressure (kPa)")
-    for a in (ax, ax2, top, axb):
+    axes_ = [ax, ax2, axb]
+    if has_p:
+        top = ax.secondary_xaxis("top")
+        step = 50 if np.nanmax(pk) <= 400 else 100
+        kt = list(np.arange(0, np.nanmax(pk) + 1, step))
+        if np.nanmax(pk) - kt[-1] > step * 0.3:
+            kt.append(round(float(np.nanmax(pk))))
+        top.set_xticks(np.interp(kt, pk, t_od), labels=[f"{k:g}" for k in kt])
+        top.set_xlabel("Applied pressure (kPa)")
+        axes_.append(top)
+    for a in axes_:
         for s in a.spines.values():
             s.set_linewidth(2)
         a.tick_params(direction="out", width=2, length=5, labelsize=10)
     ax2.spines["right"].set_color(OD_C)
     h1, l1 = ax.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
     ax.legend(h1 + h2 + [plt.Rectangle((0, 0), 1, 1, color="0.9")],
-              l1 + l2 + ["after sweep"], loc="upper center", bbox_to_anchor=(0.5, -0.17),
+              l1 + l2 + ["after sweep" if has_p else "after OD recording"], loc="upper center", bbox_to_anchor=(0.5, -0.17),
               ncol=3, frameon=False, fontsize=10)
     if title:
         fig.suptitle(title, fontsize=12, x=0.45)
@@ -125,10 +129,11 @@ def render_overlay_video(bmode_path, frames, t_s, y, ylabel, sync, out_path,
             if tt <= t_end:
                 k = int(np.argmin(np.abs(t_od - tt)))
                 do.set_data([t_od[k]], [od[k]]); do.set_visible(True)
-                ptxt = f"P = {np.interp(tt, t_od, pk):.0f} kPa"
+                ptxt = (f"P = {np.interp(tt, t_od, pk):.0f} kPa" if has_p
+                        else f"OD600 = {od[k]:.3f}")
             else:
                 do.set_visible(False)
-                ptxt = "sweep ended"
+                ptxt = "sweep ended" if has_p else "OD recording ended"
             label.set_text(f"Frame {frames[i]}/{frames[-1]}  ·  t = {tt:.1f} s  ·  {ptxt}")
             canvas.draw()
             writer.send(np.asarray(canvas.buffer_rgba())[:, :, :3].tobytes())
