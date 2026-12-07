@@ -67,9 +67,10 @@ ss.setdefault("shared_roi", None)  # vertices used for all powers
 # --------------------------------------------------------------------------- #
 #  Helpers
 # --------------------------------------------------------------------------- #
-@st.cache_data(show_spinner=False)
 def list_acquisitions(folder):
-    """Return list of (label, bmode_path) for every .iq.bmode in folder."""
+    """Return list of (label, bmode_path) for every .iq.bmode in folder.
+    Not cached: listing is instant, and a cached listing goes stale when files
+    are copied into the folder after the app first looked at it."""
     folder = Path(folder)
     out = []
     for b in sorted(folder.glob("*.iq.bmode")):
