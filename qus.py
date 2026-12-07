@@ -39,12 +39,11 @@ st.set_page_config(page_title="QUS · Nanobubble Destruction", layout="wide")
 
 st.markdown("""
 <style>
-  .stApp { background: #0e1116; }
-  h1, h2, h3 { color: #e8edf4; font-family: 'IBM Plex Mono', monospace; letter-spacing:-0.5px; }
-  .metric-card { background:#161b22; border:1px solid #2a323d; border-radius:8px;
-                 padding:14px 16px; }
-  .accent { color:#4ec9b0; }
-  .muted  { color:#7a8694; font-size:0.85rem; }
+  h1, h2, h3 { font-family: 'IBM Plex Mono', monospace; letter-spacing:-0.5px; }
+  .metric-card { background:#f6f8fa; border:1px solid #d0d7de; border-radius:8px;
+                 padding:14px 16px; color:#1f2328; }
+  .accent { color:#0f7b6c; font-weight:600; }
+  .muted  { color:#57606a; font-size:0.85rem; }
   .stDataFrame { font-family:'IBM Plex Mono', monospace; }
 </style>
 """, unsafe_allow_html=True)
@@ -364,9 +363,6 @@ with tab_results:
         for j, (k, ttl) in enumerate(keys):
             ax.flat[j].set_title(ttl); ax.flat[j].set_xlabel("frame")
             ax.flat[j].grid(alpha=0.3); ax.flat[j].legend(fontsize=7)
-        fig.patch.set_facecolor("#0e1116")
-        for a in ax.flat:
-            a.set_facecolor("#161b22")
         plt.tight_layout(); st.pyplot(fig); plt.close(fig)
 
         # destruction fits
