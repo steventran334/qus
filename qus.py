@@ -15,6 +15,7 @@ contrast view is for visualization / ROI placement; contrast QUS is not yet
 validated and is not computed here.
 """
 
+import io
 import json
 from pathlib import Path
 
@@ -104,6 +105,73 @@ def lci_to_uint8(LCI, vmin=-60, vmax=0):
     img = np.clip(LCI, vmin, vmax)
     img = (img - vmin) / (vmax - vmin) * 255
     return np.nan_to_num(img).astype(np.uint8)
+
+
+QUS_PARAMS = {"us_core": "QUS amplitude (a.u.)",
+              "SS": "Spectral slope (dB/MHz)",
+              "MBF": "Midband fit (dB)",
+              "YINT": "Y-intercept (dB)"}
+
+
+def read_pressure_sync(raw):
+    """Read a spectro.m pressure *_sync*.csv (elapsed_s, pressure_kPa, OD600)."""
+    import pandas as pd
+    df = pd.read_csv(io.BytesIO(raw))
+    cols = {c.lower().strip(): c for c in df.columns}
+    need = ["elapsed_s", "pressure_kpa", "od600"]
+    missing = [n for n in need if n not in cols]
+    if missing:
+        raise ValueError(f"missing column(s): {', '.join(missing)}")
+    df = df[[cols[n] for n in need]].dropna()
+    df.columns = ["elapsed_s", "pressure_kPa", "OD600"]
+    return df
+
+
+def overlay_figure(frames, t_s, y, ylabel, sync, offset_s=0.0, title=""):
+    """QUS parameter (left axis) + OD600 (right axis) vs frame, with applied
+    pressure on a top axis aligned to the same frames. Vevo t = 0 is taken as
+    pressure elapsed_s = 0 (+ offset_s)."""
+    frames = np.asarray(frames); t_s = np.asarray(t_s, float) - t_s[0]
+    dt = float(np.median(np.diff(t_s)))
+    p_frame = (sync["elapsed_s"].to_numpy() + offset_s) / dt + 1
+    od = sync["OD600"].to_numpy(); pk = sync["pressure_kPa"].to_numpy()
+    f_end = p_frame[-1]
+    od_c = "#2b6cb0"
+    with plt.rc_context({"font.family": "sans-serif",
+                         "font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"],
+                         "font.weight": "bold", "axes.labelweight": "bold",
+                         "axes.titleweight": "bold"}):
+        fig, ax = plt.subplots(figsize=(8, 5))
+        if f_end < frames[-1]:
+            ax.axvspan(f_end, frames[-1], color="0.9", zorder=0)
+            ax.axvline(f_end, color="0.4", ls=":", lw=1.5)
+        ax.plot(frames, y, color="k", lw=1.5, label=ylabel.split(" (")[0])
+        ax.set_xlabel("Frame"); ax.set_ylabel(ylabel); ax.set_xlim(frames[0], frames[-1])
+        ax2 = ax.twinx()
+        ax2.plot(p_frame, od, color=od_c, lw=2, ls="--", label="OD600")
+        ax2.set_ylabel("OD600", color=od_c)
+        ax2.set_ylim(0, max(1.05, float(np.nanmax(od)) * 1.05))
+        ax2.tick_params(axis="y", colors=od_c)
+        top = ax.secondary_xaxis("top")
+        step = 50 if pk.max() <= 400 else 100
+        kt = [k for k in np.arange(0, pk.max() + 1, step)]
+        if pk.max() - kt[-1] > step * 0.3:
+            kt.append(round(float(pk.max())))
+        top.set_xticks(np.interp(kt, pk, p_frame), labels=[f"{k:g}" for k in kt])
+        top.set_xlabel("Applied pressure (kPa)")
+        for a in (ax, ax2, top):
+            for s in a.spines.values():
+                s.set_linewidth(2)
+            a.tick_params(direction="out", width=2, length=6, labelsize=11)
+        ax2.spines["right"].set_color(od_c)
+        h1, l1 = ax.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
+        if f_end < frames[-1]:
+            h1 = h1 + [plt.Rectangle((0, 0), 1, 1, color="0.9")]; l1 = l1 + ["after sweep"]
+        ax.legend(h1 + h2, l1 + l2, loc="upper left", bbox_to_anchor=(1.14, 1), frameon=False)
+        if title:
+            ax.set_title(title, pad=12)
+        fig.tight_layout()
+    return fig
 
 
 def polygon_to_mask(vertices, shape, canvas_w, canvas_h):
@@ -342,3 +410,65 @@ with tab_results:
         st.dataframe(df, use_container_width=True)
         st.download_button("Download results CSV", df.to_csv(index=False),
                            "qus_destruction_results.csv", "text/csv")
+
+        # QUS + OD600 overlay (pressurization runs)
+        st.subheader("QUS + OD600 overlay")
+        st.markdown("<span class='muted'>For pressurization runs: upload the spectro.m "
+                    "<code>*_sync*.csv</code> (elapsed_s, pressure_kPa, OD600) recorded with "
+                    "this acquisition. Vevo t = 0 is taken as pressure elapsed_s = 0; use the "
+                    "offset if they were not started together.</span>",
+                    unsafe_allow_html=True)
+        oc1, oc2, oc3 = st.columns([2, 1, 1])
+        ov_lbl = oc1.selectbox("Acquisition", labels, key="ov_acq",
+                               format_func=lambda s: s[:60] + ("…" if len(s) > 60 else ""))
+        ov_par = oc2.selectbox("QUS parameter", list(QUS_PARAMS), key="ov_par",
+                               format_func=lambda k: QUS_PARAMS[k].split(" (")[0])
+        ov_off = oc3.number_input("Pressure offset (s)", value=0.0, step=0.2, key="ov_off",
+                                  help="Added to the pressure elapsed_s. Positive = the pressure "
+                                       "sweep started after the Vevo acquisition.")
+        oc4, oc5 = st.columns([2, 2])
+        ov_delta = oc4.checkbox("Plot as change from baseline", key="ov_delta",
+                                value=ov_par != "us_core",
+                                help="Subtracts the mean of the first N frames.")
+        ov_nb = oc5.number_input("Baseline frames", 1, 200, 25, key="ov_nb",
+                                 disabled=not ov_delta)
+        sync_up = st.file_uploader("Pressure sync CSV", type=["csv"], key="ov_sync")
+
+        tr = ss.results[ov_lbl]["traj"]
+        times = np.asarray(ss.results[ov_lbl]["times"], float)
+        n = min(len(tr["frames"]), len(times))
+        fr_, t_ = tr["frames"][:n], times[:n] - times[0]
+        traj_df = pd.DataFrame({"frame": fr_, "t_s": np.round(t_, 4),
+                                **{k: tr[k][:n] for k in QUS_PARAMS}})
+        if sync_up is None:
+            st.info("Upload the pressure sync CSV to draw the overlay.")
+        else:
+            try:
+                sync = read_pressure_sync(sync_up.getvalue())
+            except Exception as e:
+                st.error(f"Could not read the sync CSV: {e}")
+                sync = None
+            if sync is not None:
+                y = np.asarray(tr[ov_par][:n], float)
+                ylab = QUS_PARAMS[ov_par]
+                if ov_delta:
+                    y = y - y[:int(ov_nb)].mean()
+                    ylab = "Δ " + ylab[0].lower() + ylab[1:]
+                fig = overlay_figure(fr_, t_, y, ylab, sync, ov_off, title=ov_lbl[:60])
+                st.pyplot(fig)
+                png, svg = io.BytesIO(), io.BytesIO()
+                fig.savefig(png, format="png", dpi=300, bbox_inches="tight")
+                fig.savefig(svg, format="svg", bbox_inches="tight")
+                plt.close(fig)
+                stem = f"{ov_lbl[:40]}_{ov_par}_od600_overlay"
+                d1, d2 = st.columns(2)
+                d1.download_button("Overlay (PNG, 300 dpi)", png.getvalue(), f"{stem}.png",
+                                   "image/png")
+                d2.download_button("Overlay (SVG)", svg.getvalue(), f"{stem}.svg",
+                                   "image/svg+xml")
+        st.download_button("Per-frame QUS trajectory (CSV, for videosync)",
+                           traj_df.to_csv(index=False),
+                           f"{ov_lbl[:40]}_qus_trajectory.csv", "text/csv",
+                           help="frame, t_s (from Vevo frame clock, 0 = first frame), "
+                                "us_core, SS, MBF, YINT. Upload this to the videosync app "
+                                "to add the QUS + OD600 pane.")
