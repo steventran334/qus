@@ -25,6 +25,7 @@ import matplotlib.pyplot as plt
 from matplotlib.path import Path as MplPath
 
 import qus_pipeline as qp
+import qus_video as qv
 
 try:
     from streamlit_drawable_canvas import st_canvas
@@ -336,7 +337,8 @@ with tab_run:
                                              callback=_tick)
                 times = qp.read_frame_times(path)[:len(traj["us_core"])]
                 dest = qp.quantify_destruction(traj["us_core"], times, label=lbl)
-                ss.results[lbl] = {"traj": traj, "times": times, "destruction": dest}
+                ss.results[lbl] = {"traj": traj, "times": times, "destruction": dest,
+                                   "path": path, "roi": roi}
                 prog.progress((i + 1) / len(to_run))
             prog.progress(1.0, text=f"Done · {n_run} acquisitions")
             st.success(f"Processed {len(to_run)} acquisitions.")
@@ -472,6 +474,40 @@ with tab_results:
                                    "image/png")
                 d2.download_button("Overlay (SVG)", svg.getvalue(), f"{stem}.svg",
                                    "image/svg+xml")
+
+                # review video: B-mode frame + overlay with a moving cursor
+                st.markdown("**Review video**")
+                res = ss.results[ov_lbl]
+                bpath = res.get("path") or dict(acqs).get(ov_lbl)
+                v1, v2 = st.columns([1, 2])
+                speed = v1.select_slider("Playback speed", [1.0, 2.0, 4.0, 8.0], value=4.0,
+                                         key="ov_speed", format_func=lambda x: f"{x:g}×")
+                vkey = (ov_lbl, ov_par, bool(ov_delta), int(ov_nb), float(ov_off), speed,
+                        sync_up.name)
+                if not bpath or not Path(bpath).exists():
+                    st.info("The .iq.bmode for this run isn't in the experiment folder, so the "
+                            "B-mode video can't be made.")
+                elif v2.button("Render review video", key="ov_render"):
+                    import tempfile
+                    vprog = st.progress(0.0, text="Rendering…")
+                    param = qp.parse_vsi_xml(str(bpath).replace(".iq.bmode", ".iq.xml"))
+                    with tempfile.TemporaryDirectory() as td:
+                        out = Path(td) / "review.mp4"
+                        qv.render_overlay_video(
+                            bpath, fr_, t_, y, ylab, sync, out, offset_s=ov_off,
+                            roi_mm=qv.roi_vertices_mm(res.get("roi"), param),
+                            title=ov_lbl[:60], speed=speed,
+                            progress=lambda i, n: vprog.progress(
+                                i / n, text=f"Rendering frame {i}/{n}"))
+                        ss["ov_video"] = (vkey, out.read_bytes())
+                    vprog.progress(1.0, text="Done")
+                vid = ss.get("ov_video")
+                if vid and vid[0] == vkey:
+                    st.video(vid[1])
+                    st.download_button("Review video (MP4)", vid[1], f"{stem}_review.mp4",
+                                       "video/mp4")
+                elif vid:
+                    st.caption("Settings changed since the last render. Render again to update.")
         st.download_button("Per-frame QUS trajectory (CSV, for videosync)",
                            traj_df.to_csv(index=False),
                            f"{ov_lbl[:40]}_qus_trajectory.csv", "text/csv",
